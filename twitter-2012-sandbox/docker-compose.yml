@@ -1,0 +1,108 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: twitter
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: twitter2012
+    ports:
+      - "5432:5432"
+    cpus: "1.0"
+    mem_limit: "512m"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U twitter -d twitter2012"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "6379:6379"
+    cpus: "0.5"
+    mem_limit: "160m"
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    cpus: "0.5"
+    mem_limit: "512m"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build: ./app
+    command: python -m uvicorn main:app --host 0.0.0.0 --port 8000 --workers 2
+    environment:
+      DATABASE_URL: postgresql://twitter:secret@postgres:5432/twitter2012
+      REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      FANOUT_MODE: ${FANOUT_MODE:-hybrid}
+      CELEBRITY_THRESHOLD: ${CELEBRITY_THRESHOLD:-500}
+    ports:
+      - "8000:8000"
+    cpus: "1.0"
+    mem_limit: "512m"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  worker:
+    build: ./app
+    command: python worker.py
+    environment:
+      DATABASE_URL: postgresql://twitter:secret@postgres:5432/twitter2012
+      REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+    cpus: "0.5"
+    mem_limit: "512m"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  locust:
+    image: locustio/locust:2.31.8
+    volumes:
+      - ./loadtest:/mnt/locust
+    command: -f /mnt/locust/locustfile.py --host http://api:8000
+    ports:
+      - "8089:8089"
+    depends_on:
+      - api
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090"
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    privileged: true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    ports:
+      - "8080:8080"
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
